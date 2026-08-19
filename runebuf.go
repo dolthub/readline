@@ -509,30 +509,35 @@ func (r *RuneBuffer) output() []byte {
 	return buf.Bytes()
 }
 
+// getBackspaceSequence returns the escape sequence that moves the
+// cursor from the end of the drawn line back to the insertion point.
+//
+// The boundary at the end of the buffer counts only when
+// isInLineEdge reports true, because output writes a space and a
+// backspace there to force a wrap the terminal was still owing.
+// Without that term the cursor is left one row too low.
 func (r *RuneBuffer) getBackspaceSequence() []byte {
-	var sep = map[int]bool{}
-
-	var i int
-	for {
-		if i >= runes.WidthAll(r.buf) {
-			break
-		}
-
-		if i == 0 {
-			i -= r.promptLen()
-		}
-		i += r.width
-
-		sep[i] = true
-	}
 	var buf []byte
-	for i := len(r.buf); i > r.idx; i-- {
-		// move input to the left of one
-		buf = append(buf, '\b')
-		if sep[i] {
-			// up one line, go to the start of the line and move cursor right to the end (r.width)
-			buf = append(buf, "\033[A\r"+"\033["+strconv.Itoa(r.width)+"C"...)
+	bufw := runes.WidthAll(r.buf)
+
+	// cbuf and cidx hold the column of the buffer end and of the cursor.
+	var cbuf int = len(r.buf)
+	var cidx int = r.idx
+	edge := r.isInLineEdge()
+	for sep := r.width - r.promptLen(); sep < bufw ||
+		(sep == bufw && edge); sep += r.width {
+		cbuf -= r.width
+		if r.idx < sep {
+			buf = append(buf, "\033[A"...)
+		} else {
+			cidx -= r.width
 		}
+	}
+
+	if cidx > cbuf {
+		buf = append(buf, "\033["+strconv.Itoa(cidx-cbuf)+"C"...)
+	} else if cbuf > cidx {
+		buf = append(buf, "\033["+strconv.Itoa(cbuf-cidx)+"D"...)
 	}
 
 	return buf
