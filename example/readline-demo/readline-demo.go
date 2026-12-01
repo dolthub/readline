@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/chzyer/readline"
+	"github.com/dolthub/readline"
 )
 
 func usage(w io.Writer) {
