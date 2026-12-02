@@ -79,9 +79,18 @@ func (s *screen) unsupportedf(format string, a ...interface{}) {
 	}
 }
 
+// wideTail fills the right-hand cell of a double-width rune.
+const wideTail = 0
+
 // line returns the text of row with trailing spaces removed.
 func (s *screen) line(row int) string {
-	return strings.TrimRight(string(s.cells[row]), " ")
+	var b strings.Builder
+	for _, c := range s.cells[row] {
+		if c != wideTail {
+			b.WriteRune(c)
+		}
+	}
+	return strings.TrimRight(b.String(), " ")
 }
 
 // lineFeed moves the cursor down one row and leaves the column alone.
@@ -95,14 +104,26 @@ func (s *screen) lineFeed() {
 	}
 }
 
-// put writes r at the cursor and advances one column.
+// put writes r at the cursor and advances one column, or two for a
+// double-width rune.
 //
-// A wrap owed by an earlier write is taken first. Writing into the
-// last column owes a wrap rather than taking it.
+// A wrap owed by an earlier write is taken first. A double-width rune
+// that does not fit in the last column wraps before it is written.
+// Writing into the last column owes a wrap rather than taking it.
 func (s *screen) put(r rune) {
 	if s.wrapPending {
 		s.lineFeed()
 		s.col, s.wrapPending = 0, false
+	}
+	if runes.Width(r) == 2 {
+		if s.col == s.w-1 {
+			s.blank(s.row, s.col, s.col)
+			s.lineFeed()
+			s.col = 0
+		}
+		s.cells[s.row][s.col] = r
+		s.col++
+		r = wideTail
 	}
 	s.cells[s.row][s.col] = r
 	if s.col++; s.col == s.w {
@@ -347,5 +368,139 @@ func TestRedrawLeavesCursorOnIdxLine(t *testing.T) {
 					tc.idx, row, col, wantRow, wantCol)
 			}
 		})
+	}
+}
+
+// wideCursorPosition returns the row, counted from the start of the
+// prompt, and the column at which a terminal draws the rune after n
+// double-width runes that follow a prompt of promptLen columns.
+func wideCursorPosition(width, promptLen, n int) (row, col int) {
+	row, col = promptLen/width, promptLen%width
+	for i := 0; i < n; i++ {
+		if col+2 > width {
+			row, col = row+1, 0
+		}
+		if col += 2; col == width {
+			row, col = row+1, 0
+		}
+	}
+	if col+2 > width {
+		row, col = row+1, 0
+	}
+	return row, col
+}
+
+// TestRedrawPlacesCursorAmongWideRunes checks the cursor after a
+// redraw of a line of double-width runes, including a row whose last
+// column is left blank because the next rune does not fit.
+func TestRedrawPlacesCursorAmongWideRunes(t *testing.T) {
+	cases := map[string]struct{ width, promptLen, n, idx int }{
+		"one line":                   {20, 2, 5, 2},
+		"wraps cursor on first line": {20, 2, 15, 3},
+		"wraps cursor on last line":  {20, 2, 15, 13},
+		"exact fill":                 {20, 2, 9, 4},
+		"blank last column first":    {20, 3, 15, 3},
+		"blank last column last":     {20, 3, 15, 13},
+		"cursor on wrapped rune":     {20, 3, 15, 8},
+		"prompt wider than terminal": {16, 23, 10, 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, endCol := wideCursorPosition(tc.width,
+				tc.promptLen, tc.n); isWindows && endCol == 0 {
+				t.Skip("isInLineEdge is hard-false on " +
+					"Windows, so output writes no \" \\b\"")
+			}
+			const promptRow = 5
+			s := newScreen(tc.width, 40)
+			s.row = promptRow
+
+			prompt := strings.Repeat("p", tc.promptLen)
+			rb := newTestBuffer(s, prompt, tc.width)
+			rb.buf = []rune(strings.Repeat("\u4e2d", tc.n))
+			rb.idx = tc.idx
+			rb.print()
+
+			checkModeled(t, s)
+			row, col := s.row-promptRow, s.col
+			wantRow, wantCol := wideCursorPosition(tc.width,
+				tc.promptLen, tc.idx)
+			if row != wantRow || col != wantCol ||
+				rb.idxLine(tc.width) != wantRow {
+				t.Errorf("print(width=%d promptLen=%d n=%d "+
+					"idx=%d): cursor at row %d column %d, "+
+					"idxLine %d; want row %d column %d",
+					tc.width, tc.promptLen, tc.n, tc.idx, row,
+					col, rb.idxLine(tc.width), wantRow, wantCol)
+			}
+		})
+	}
+}
+
+// TestEditingWideRunesKeepsPriorOutput edits the middle of a wrapped
+// line of double-width runes and checks the output above the prompt.
+func TestEditingWideRunesKeepsPriorOutput(t *testing.T) {
+	for _, prompt := range []string{"> ", ">> "} {
+		t.Run(prompt, func(t *testing.T) {
+			const width, height, promptRow = 20, 24, 12
+			s := screenWithPriorOutput(width, height, promptRow)
+			rb := newTestBuffer(s, prompt, width)
+			rb.WriteRunes([]rune(strings.Repeat("\u4e2d", 15)))
+			rb.MoveBackward()
+			rb.MoveBackward()
+			rb.WriteRune('a')
+			rb.WriteRune('\u4e2d')
+
+			checkModeled(t, s)
+			checkPriorOutput(t, s, promptRow,
+				fmt.Sprintf("prompt=%q", prompt))
+		})
+	}
+}
+
+// TestRedrawKeepsWidePromptInPlace checks that a prompt wider than the
+// terminal is redrawn over itself rather than below a stale copy, also
+// once the buffer is empty again.
+func TestRedrawKeepsWidePromptInPlace(t *testing.T) {
+	const prompt = "standard_charge_files> "
+	const width, height, promptRow = 16, 24, 12
+	s := screenWithPriorOutput(width, height, promptRow)
+	rb := newTestBuffer(s, prompt, width)
+	rb.WriteRunes([]rune("select"))
+	for i := 0; i < len("select"); i++ {
+		rb.Backspace()
+	}
+	rb.WriteRune('x')
+
+	checkModeled(t, s)
+	checkPriorOutput(t, s, promptRow, "prompt wider than terminal")
+	want := []string{"standard_charge_", "files> x", ""}
+	for i, w := range want {
+		if got := s.line(promptRow + i); got != w {
+			t.Errorf("row %d below the prompt: got %q, want %q",
+				i, got, w)
+		}
+	}
+}
+
+// TestNewLineStartsBelowPreviousLine checks that the first redraw of
+// a new line does not climb into the line before it.
+func TestNewLineStartsBelowPreviousLine(t *testing.T) {
+	const prompt = "standard_charge_files> "
+	const width, height, promptRow = 16, 24, 12
+	s := screenWithPriorOutput(width, height, promptRow)
+	rb := newTestBuffer(s, prompt, width)
+	rb.WriteRunes([]rune("select 1;\n"))
+	rb.Reset()
+	rb.Refresh(nil)
+
+	checkModeled(t, s)
+	want := []string{"standard_charge_", "files> select 1;",
+		"standard_charge_", "files>"}
+	for i, w := range want {
+		if got := s.line(promptRow + i); got != w {
+			t.Errorf("row %d below the prompt: got %q, want %q",
+				i, got, w)
+		}
 	}
 }

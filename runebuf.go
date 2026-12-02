@@ -20,7 +20,10 @@ type RuneBuffer struct {
 	prompt []rune
 	w      io.Writer
 
-	hadClean    bool
+	hadClean bool
+	// drawn reports whether the prompt of the current line is on
+	// screen, so a clean has rows above the cursor to climb.
+	drawn       bool
 	interactive bool
 	cfg         *Config
 
@@ -384,8 +387,14 @@ func (r *RuneBuffer) LineCount(width int) int {
 	if width == -1 {
 		width = r.width
 	}
-	return LineCount(width,
-		runes.WidthAll(r.buf)+r.PromptLen())
+	if width <= 0 {
+		return 1
+	}
+	row, col := layoutEnd(r.promptLen(), width, r.buf)
+	if col == 0 && row > 0 {
+		return row
+	}
+	return row + 1
 }
 
 func (r *RuneBuffer) MoveTo(ch rune, prevChar, reverse bool) (success bool) {
@@ -418,15 +427,40 @@ func (r *RuneBuffer) MoveTo(ch rune, prevChar, reverse bool) (success bool) {
 }
 
 func (r *RuneBuffer) isInLineEdge() bool {
-	if isWindows {
+	if isWindows || r.width <= 0 {
 		return false
 	}
-	sp := r.getSplitByLine(r.buf)
-	return len(sp[len(sp)-1]) == 0
+	_, col := layoutEnd(r.promptLen(), r.width, r.buf)
+	return col == 0
 }
 
-func (r *RuneBuffer) getSplitByLine(rs []rune) []string {
-	return SplitByLine(r.promptLen(), r.width, rs)
+// layoutEnd returns the row and column, counted from the start of the
+// prompt, just past the last rune of rs when drawn after a prompt of
+// promptLen columns on a terminal width columns wide. A row that is
+// filled exactly ends at column 0 of the next row. A wide rune that
+// does not fit in the rest of a row is drawn at the start of the next.
+func layoutEnd(promptLen, width int, rs []rune) (row, col int) {
+	row, col = promptLen/width, promptLen%width
+	for _, c := range rs {
+		w := runes.Width(c)
+		if col+w > width {
+			row, col = row+1, 0
+		}
+		if col += w; col >= width {
+			row, col = row+1, 0
+		}
+	}
+	return row, col
+}
+
+// cursorPosition returns the row and column, counted from the start of
+// the prompt, of the cell the cursor sits on after a redraw.
+func (r *RuneBuffer) cursorPosition(width int) (row, col int) {
+	row, col = layoutEnd(r.promptLen(), width, r.buf[:r.idx])
+	if r.idx < len(r.buf) && col+runes.Width(r.buf[r.idx]) > width {
+		row, col = row+1, 0
+	}
+	return row, col
 }
 
 func (r *RuneBuffer) IdxLine(width int) int {
@@ -436,11 +470,11 @@ func (r *RuneBuffer) IdxLine(width int) int {
 }
 
 func (r *RuneBuffer) idxLine(width int) int {
-	if width == 0 {
+	if width <= 0 || !r.drawn {
 		return 0
 	}
-	sp := r.getSplitByLine(r.buf[:r.idx])
-	return len(sp) - 1
+	row, _ := r.cursorPosition(width)
+	return row
 }
 
 func (r *RuneBuffer) CursorLineCount() int {
@@ -474,6 +508,7 @@ func (r *RuneBuffer) SetOffset(offset string) {
 func (r *RuneBuffer) print() {
 	r.w.Write(r.output())
 	r.hadClean = false
+	r.drawn = true
 }
 
 func (r *RuneBuffer) output() []byte {
@@ -512,42 +547,45 @@ func (r *RuneBuffer) output() []byte {
 // getBackspaceSequence returns the escape sequence that moves the
 // cursor from the end of the drawn line back to the insertion point.
 //
-// The boundary at the end of the buffer counts only when
-// isInLineEdge reports true, because output writes a space and a
-// backspace there to force a wrap the terminal was still owing.
-// Without that term the cursor is left one row too low.
+// When the buffer exactly fills its last row, output writes a space and
+// a backspace to take the wrap the terminal still owes, so the end is at
+// the start of the next row. Without that write (Windows) the cursor
+// stays on the last column of the filled row.
 func (r *RuneBuffer) getBackspaceSequence() []byte {
+	if r.width <= 0 {
+		return r.getBackspaceSequenceUnwrapped()
+	}
+	endRow, endCol := layoutEnd(r.promptLen(), r.width, r.buf)
+	if endCol == 0 && endRow > 0 && !r.isInLineEdge() {
+		endRow, endCol = endRow-1, r.width-1
+	}
+	idxRow, idxCol := r.cursorPosition(r.width)
+
 	var buf []byte
-	bufw := runes.WidthAll(r.buf)
-
-	// cbuf and cidx hold the column of the buffer end and of the cursor.
-	var cbuf int = len(r.buf)
-	var cidx int = r.idx
-	edge := r.isInLineEdge()
-	for sep := r.width - r.promptLen(); sep < bufw ||
-		(sep == bufw && edge); sep += r.width {
-		cbuf -= r.width
-		if r.idx < sep {
-			buf = append(buf, "\033[A"...)
-		} else {
-			cidx -= r.width
-		}
+	for i := idxRow; i < endRow; i++ {
+		buf = append(buf, "\033[A"...)
 	}
-
-	if cidx > cbuf {
-		buf = append(buf, "\033["+strconv.Itoa(cidx-cbuf)+"C"...)
-	} else if cbuf > cidx {
-		buf = append(buf, "\033["+strconv.Itoa(cbuf-cidx)+"D"...)
+	if idxCol > endCol {
+		buf = append(buf, "\033["+strconv.Itoa(idxCol-endCol)+"C"...)
+	} else if endCol > idxCol {
+		buf = append(buf, "\033["+strconv.Itoa(endCol-idxCol)+"D"...)
 	}
-
 	return buf
+}
 
+func (r *RuneBuffer) getBackspaceSequenceUnwrapped() []byte {
+	n := runes.WidthAll(r.buf[r.idx:])
+	if n == 0 {
+		return nil
+	}
+	return []byte("\033[" + strconv.Itoa(n) + "D")
 }
 
 func (r *RuneBuffer) Reset() []rune {
 	ret := runes.Copy(r.buf)
 	r.buf = r.buf[:0]
 	r.idx = 0
+	r.drawn = false
 	return ret
 }
 
