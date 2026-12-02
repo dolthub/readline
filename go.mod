@@ -1,4 +1,4 @@
-module github.com/chzyer/readline
+module github.com/dolthub/readline
 
 go 1.15
 
